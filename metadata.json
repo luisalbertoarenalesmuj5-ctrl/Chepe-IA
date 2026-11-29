@@ -1,0 +1,6 @@
+{
+  "name": "CHEPE AI",
+  "description": "Plataforma avanzada de asistente de IA en español con razonamiento multimodal, voz bidireccional, búsqueda web verificada, generación de código con vista previa, calculadora científica y memoria autorizada.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
