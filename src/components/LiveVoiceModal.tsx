@@ -786,7 +786,14 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
         };
       };
 
-      connectLiveWebSocket(0);
+      if (
+        typeof window !== 'undefined' &&
+        window.location.hostname.endsWith('.vercel.app')
+      ) {
+        activateHttpVoiceFallback();
+      } else {
+        connectLiveWebSocket(0);
+      }
       void attachMicrophonePipeline(false);
     };
 

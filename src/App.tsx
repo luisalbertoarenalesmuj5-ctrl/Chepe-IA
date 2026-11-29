@@ -59,6 +59,57 @@ const NAV_ITEMS: Array<{
   { id: 'about', label: 'Acerca de', icon: Info },
 ];
 
+const BUILTIN_MODELS_FALLBACK: ChepeModelDefinition[] = [
+  {
+    id: 'chepe-1',
+    name: 'Chepe-1',
+    tagline: 'Modelo principal equilibrado',
+    description:
+      'Modelo estándar oficial de Chepe AI para conversación general, programación, cálculo exacto y búsqueda web.',
+    reasoningDepth: 'high',
+    defaultWebSearch: false,
+    capabilities: ['Texto', 'Código', 'Web', 'Matemáticas', 'Archivos'],
+    systemPromptAddon: '',
+    isCustom: false,
+  },
+  {
+    id: 'chepe-1-pro',
+    name: 'Chepe-1 Pro',
+    tagline: 'Razonamiento profundo y arquitectura',
+    description:
+      'Optimizado para problemas complejos, ingeniería de software, análisis estratégico y matemáticas avanzadas.',
+    reasoningDepth: 'xhigh',
+    defaultWebSearch: false,
+    capabilities: ['Razonamiento profundo', 'Arquitectura', 'STEM', 'Código avanzado'],
+    systemPromptAddon: '',
+    isCustom: false,
+  },
+  {
+    id: 'chepe-1-flash',
+    name: 'Chepe-1 Rápido',
+    tagline: 'Baja latencia y respuestas ágiles',
+    description:
+      'Diseñado para respuestas inmediatas, resúmenes ejecutivos y chat ágil.',
+    reasoningDepth: 'low',
+    defaultWebSearch: false,
+    capabilities: ['Alta velocidad', 'Resúmenes', 'Redacción', 'Chat ágil'],
+    systemPromptAddon: '',
+    isCustom: false,
+  },
+  {
+    id: 'chepe-1-vision',
+    name: 'Chepe-1 Visión',
+    tagline: 'Especialista multimodal y OCR',
+    description:
+      'Enfocado en interpretar capturas de pantalla, fotografías, documentos PDF y diagramas técnicos.',
+    reasoningDepth: 'high',
+    defaultWebSearch: false,
+    capabilities: ['Imágenes', 'OCR', 'PDF', 'Análisis visual'],
+    systemPromptAddon: '',
+    isCustom: false,
+  },
+];
+
 export default function App() {
   const [section, setSection] = useState<WorkspaceSection>('home');
   const [toolsInitialTab, setToolsInitialTab] = useState<ToolTab>('calculator');
@@ -79,7 +130,7 @@ export default function App() {
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [chepeModels, setChepeModels] = useState<ChepeModelDefinition[]>([]);
+  const [chepeModels, setChepeModels] = useState<ChepeModelDefinition[]>(BUILTIN_MODELS_FALLBACK);
   const [chepeApiConfig, setChepeApiConfig] = useState<ChepeApiConfig>({
     defaultModelId: 'chepe-1',
     apiEnabled: true,

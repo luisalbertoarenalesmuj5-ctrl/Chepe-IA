@@ -17,7 +17,9 @@ interface ChepeStoreData {
   apiConfig: ChepeApiConfig;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), '.chepe-data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join('/tmp', '.chepe-data')
+  : path.resolve(process.cwd(), '.chepe-data');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
 
 const DEFAULT_API_CONFIG: ChepeApiConfig = {
@@ -33,6 +35,8 @@ const DEFAULT_STORE: ChepeStoreData = {
   apiConfig: DEFAULT_API_CONFIG,
 };
 
+let inMemoryFallbackStore: ChepeStoreData | null = null;
+
 function ensureStoreFile(): void {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -47,7 +51,7 @@ export function readStore(): ChepeStoreData {
     ensureStoreFile();
     const raw = fs.readFileSync(STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<ChepeStoreData>;
-    return {
+    const normalized: ChepeStoreData = {
       memories: Array.isArray(parsed.memories) ? parsed.memories : [],
       conversations: Array.isArray(parsed.conversations) ? parsed.conversations : [],
       calculatorHistory: Array.isArray(parsed.calculatorHistory) ? parsed.calculatorHistory : [],
@@ -64,16 +68,33 @@ export function readStore(): ChepeStoreData {
             : DEFAULT_API_CONFIG.apiEnabled,
       },
     };
+    inMemoryFallbackStore = normalized;
+    return normalized;
   } catch {
-    return { ...DEFAULT_STORE };
+    if (inMemoryFallbackStore) {
+      return inMemoryFallbackStore;
+    }
+    inMemoryFallbackStore = {
+      memories: [],
+      conversations: [],
+      calculatorHistory: [],
+      customModels: [],
+      apiConfig: { ...DEFAULT_API_CONFIG },
+    };
+    return inMemoryFallbackStore;
   }
 }
 
 export function writeStore(data: ChepeStoreData): void {
-  ensureStoreFile();
-  const tmpPath = `${STORE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+  inMemoryFallbackStore = data;
+  try {
+    ensureStoreFile();
+    const tmpPath = `${STORE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, STORE_PATH);
+  } catch {
+    // Keep inMemoryFallbackStore when running on a strictly read-only filesystem
+  }
 }
 
 export function getActiveMemories(): MemoryItem[] {

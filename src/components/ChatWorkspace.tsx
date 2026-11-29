@@ -282,27 +282,58 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     if (!overrideAttachments) setAttachments([]);
 
     try {
+      const payloadBody = JSON.stringify({
+        conversationId: conversation?.id,
+        message: textToSend,
+        attachments: sentAttachments,
+        options: {
+          modelId: selectedModelId,
+          thinkingDepth,
+          enableWebSearch,
+          enableTools: true,
+          language,
+        },
+      });
+
       const resp = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          conversationId: conversation?.id,
-          message: textToSend,
-          attachments: sentAttachments,
-          options: {
-            modelId: selectedModelId,
-            thinkingDepth,
-            enableWebSearch,
-            enableTools: true,
-            language,
-          },
-        }),
+        body: payloadBody,
       });
 
       const contentType = resp.headers.get('content-type') || '';
       if (!resp.ok || !contentType.includes('text/event-stream') || !resp.body) {
+        if (resp.ok || resp.status === 404 || resp.status === 405 || resp.status === 501) {
+          const fallbackResp = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payloadBody,
+          });
+          const fallbackData = (await fallbackResp.json().catch(() => ({}))) as {
+            conversation?: ConversationThread;
+            assistantMessage?: ChatMessage;
+            error?: string;
+          };
+          if (fallbackResp.ok && fallbackData.conversation) {
+            setStreamingReply(null);
+            onConversationUpdated(fallbackData.conversation);
+            if (autoSpeak && fallbackData.assistantMessage?.text) {
+              void speakMessage(fallbackData.assistantMessage.id, fallbackData.assistantMessage.text);
+            }
+            return;
+          }
+          if (fallbackResp.status === 404) {
+            throw new Error(
+              'El servidor API (/api/chat) no responde (404). Si desplegaste en Vercel, verifica que api/index.ts, vercel.json y GEMINI_API_KEY estén desplegados.'
+            );
+          }
+          throw new Error(
+            fallbackData.error || `Error del servidor (${fallbackResp.status}).`
+          );
+        }
+
         const data = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(data.error || 'No se pudo obtener respuesta del servidor.');
+        throw new Error(data.error || `No se pudo obtener respuesta del servidor (${resp.status}).`);
       }
 
       const reader = resp.body.getReader();
