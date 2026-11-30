@@ -62,8 +62,8 @@ app.get('/api/health', (_req, res) => {
   const apiConfig = getChepeApiConfig();
   res.json({
     ok: true,
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
-    hasChepeApiKey: Boolean(process.env.CHEPE_API_KEY),
+    hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim()),
+    hasChepeApiKey: Boolean(process.env.CHEPE_API_KEY?.trim()),
     chepeApi: {
       enabled: apiConfig.apiEnabled,
       defaultModelId: apiConfig.defaultModelId,

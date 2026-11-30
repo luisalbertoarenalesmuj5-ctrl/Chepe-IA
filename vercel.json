@@ -10,7 +10,7 @@
       "destination": "/api/index"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/|assets/|favicon\\.ico|favicon\\.png|apple-touch-icon\\.png).*)",
       "destination": "/index.html"
     }
   ]

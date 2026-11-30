@@ -23,7 +23,7 @@ export function markModelCooldown(model: string, err: unknown): void {
 }
 
 export function getGeminiClient(apiVersion?: string): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(
       'Falta configurar GEMINI_API_KEY en el entorno del servidor (Settings > Secrets).'
