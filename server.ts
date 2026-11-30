@@ -1678,6 +1678,24 @@ app.post('/api/gmail/summarize', async (req, res) => {
 // ========================
 // CHEPE AI Own Models & REST API (/api/v1/*)
 // ========================
+app.use(['/api/v1/chat/completions', '/api/v1/models'], (req, res, next) => {
+  const isCompletions = req.baseUrl === '/api/v1/chat/completions' && req.path === '/';
+  const isModelsList =
+    req.baseUrl === '/api/v1/models' &&
+    req.path === '/' &&
+    (req.method === 'GET' || req.method === 'OPTIONS');
+  if (isCompletions || isModelsList) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Chepe-Playground');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
+  next();
+});
+
 function safeTokenEquals(provided: string, expected: string): boolean {
   const a = crypto.createHash('sha256').update(provided).digest();
   const b = crypto.createHash('sha256').update(expected).digest();
