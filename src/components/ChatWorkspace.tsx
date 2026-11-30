@@ -295,6 +295,33 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         },
       });
 
+      const sendViaJsonFallback = async (): Promise<boolean> => {
+        const fallbackResp = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payloadBody,
+        });
+        const fallbackData = (await fallbackResp.json().catch(() => ({}))) as {
+          conversation?: ConversationThread;
+          assistantMessage?: ChatMessage;
+          error?: string;
+        };
+        if (fallbackResp.ok && fallbackData.conversation) {
+          setStreamingReply(null);
+          onConversationUpdated(fallbackData.conversation);
+          if (autoSpeak && fallbackData.assistantMessage?.text) {
+            void speakMessage(fallbackData.assistantMessage.id, fallbackData.assistantMessage.text);
+          }
+          return true;
+        }
+        if (fallbackResp.status === 404) {
+          throw new Error(
+            'El servidor API (/api/chat) no responde (404). Si desplegaste en Vercel, verifica que api/index.ts, vercel.json y GEMINI_API_KEY estén desplegados.'
+          );
+        }
+        throw new Error(fallbackData.error || `Error del servidor (${fallbackResp.status}).`);
+      };
+
       const resp = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -304,32 +331,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       const contentType = resp.headers.get('content-type') || '';
       if (!resp.ok || !contentType.includes('text/event-stream') || !resp.body) {
         if (resp.ok || resp.status === 404 || resp.status === 405 || resp.status === 501) {
-          const fallbackResp = await fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: payloadBody,
-          });
-          const fallbackData = (await fallbackResp.json().catch(() => ({}))) as {
-            conversation?: ConversationThread;
-            assistantMessage?: ChatMessage;
-            error?: string;
-          };
-          if (fallbackResp.ok && fallbackData.conversation) {
-            setStreamingReply(null);
-            onConversationUpdated(fallbackData.conversation);
-            if (autoSpeak && fallbackData.assistantMessage?.text) {
-              void speakMessage(fallbackData.assistantMessage.id, fallbackData.assistantMessage.text);
-            }
-            return;
-          }
-          if (fallbackResp.status === 404) {
-            throw new Error(
-              'El servidor API (/api/chat) no responde (404). Si desplegaste en Vercel, verifica que api/index.ts, vercel.json y GEMINI_API_KEY estén desplegados.'
-            );
-          }
-          throw new Error(
-            fallbackData.error || `Error del servidor (${fallbackResp.status}).`
-          );
+          await sendViaJsonFallback();
+          return;
         }
 
         const data = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -339,63 +342,90 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let finalPayload: {
-        conversation?: ConversationThread;
-        assistantMessage?: ChatMessage;
-      } | null = null;
+      const streamState: {
+        finalPayload: {
+          conversation?: ConversationThread;
+          assistantMessage?: ChatMessage;
+        } | null;
+        explicitServerError: string | null;
+      } = {
+        finalPayload: null,
+        explicitServerError: null,
+      };
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+      const processRawEvent = (rawEvent: string) => {
+        const dataLines = rawEvent
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.replace(/^data:\s*/, ''));
+        if (dataLines.length === 0) return;
 
-        let boundary = buffer.indexOf('\n\n');
-        while (boundary !== -1) {
-          const rawEvent = buffer.slice(0, boundary).trim();
-          buffer = buffer.slice(boundary + 2);
-
-          if (rawEvent.startsWith('data:')) {
-            const jsonStr = rawEvent.replace(/^data:\s*/, '');
-            try {
-              const evt = JSON.parse(jsonStr) as {
-                type?: string;
-                text?: string;
-                error?: string;
-                conversation?: ConversationThread;
-                assistantMessage?: ChatMessage;
-              };
-              if (evt.type === 'delta' && evt.text) {
-                setStreamingReply((prev) =>
-                  prev ? { ...prev, assistantText: prev.assistantText + evt.text } : prev
-                );
-              } else if (evt.type === 'done') {
-                finalPayload = {
-                  conversation: evt.conversation,
-                  assistantMessage: evt.assistantMessage,
-                };
-              } else if (evt.type === 'error') {
-                throw new Error(evt.error || 'Error al generar respuesta.');
-              }
-            } catch (parseErr) {
-              if (parseErr instanceof Error && parseErr.message !== 'Unexpected end of JSON input') {
-                throw parseErr;
-              }
-            }
+        const jsonStr = dataLines.join('\n');
+        try {
+          const evt = JSON.parse(jsonStr) as {
+            type?: string;
+            text?: string;
+            error?: string;
+            conversation?: ConversationThread;
+            assistantMessage?: ChatMessage;
+          };
+          if (evt.type === 'delta' && evt.text) {
+            setStreamingReply((prev) =>
+              prev ? { ...prev, assistantText: prev.assistantText + evt.text } : prev
+            );
+          } else if (evt.type === 'done') {
+            streamState.finalPayload = {
+              conversation: evt.conversation,
+              assistantMessage: evt.assistantMessage,
+            };
+          } else if (evt.type === 'error') {
+            streamState.explicitServerError = evt.error || 'Error al generar respuesta.';
           }
-
-          boundary = buffer.indexOf('\n\n');
+        } catch {
+          // ignore partial or heartbeat chunks
         }
+      };
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary !== -1) {
+            const rawEvent = buffer.slice(0, boundary).trim();
+            buffer = buffer.slice(boundary + 2);
+            if (rawEvent) processRawEvent(rawEvent);
+            if (streamState.explicitServerError) break;
+            boundary = buffer.indexOf('\n\n');
+          }
+          if (streamState.explicitServerError) break;
+        }
+        if (!streamState.explicitServerError && buffer.trim()) {
+          processRawEvent(buffer.trim());
+        }
+      } catch {
+        // Stream aborted/interrupted at transport level; allow JSON fallback below
       }
 
-      if (!finalPayload?.conversation) {
-        throw new Error('La respuesta se interrumpió antes de completarse.');
+      if (streamState.explicitServerError) {
+        throw new Error(streamState.explicitServerError);
+      }
+
+      if (!streamState.finalPayload?.conversation) {
+        await sendViaJsonFallback();
+        return;
       }
 
       setStreamingReply(null);
-      onConversationUpdated(finalPayload.conversation);
+      onConversationUpdated(streamState.finalPayload.conversation);
 
-      if (autoSpeak && finalPayload.assistantMessage?.text) {
-        void speakMessage(finalPayload.assistantMessage.id, finalPayload.assistantMessage.text);
+      if (autoSpeak && streamState.finalPayload.assistantMessage?.text) {
+        void speakMessage(
+          streamState.finalPayload.assistantMessage.id,
+          streamState.finalPayload.assistantMessage.text
+        );
       }
     } catch (err) {
       setStreamingReply(null);

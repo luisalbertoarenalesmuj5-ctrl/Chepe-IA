@@ -8,6 +8,7 @@ export const MODEL_TTS = 'gemini-3.8-flash-lite-tts';
 export const MODEL_LIVE = 'gemini-3.8-live';
 
 const modelCooldownUntil: Record<string, number> = {};
+let searchGroundingCooldownUntil = 0;
 
 export function isModelInCooldown(model: string): boolean {
   const until = modelCooldownUntil[model] ?? 0;
@@ -19,6 +20,17 @@ export function markModelCooldown(model: string, err: unknown): void {
   if (isTransientGeminiError(err) || isNotFoundError(err)) {
     const isDaily = lower.includes('perday') || lower.includes('per day');
     modelCooldownUntil[model] = Date.now() + (isDaily ? 30 * 60_000 : 120_000);
+  }
+}
+
+export function isSearchGroundingInCooldown(): boolean {
+  return Date.now() < searchGroundingCooldownUntil;
+}
+
+export function markSearchGroundingCooldown(err: unknown): void {
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (isQuotaOrRateError(err) || lower.includes('invalid') || lower.includes('not supported') || lower.includes('403')) {
+    searchGroundingCooldownUntil = Date.now() + 180_000;
   }
 }
 

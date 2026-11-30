@@ -11,9 +11,11 @@ import {
   getGeminiClient,
   isNotFoundError,
   isQuotaOrRateError,
+  isSearchGroundingInCooldown,
   isTransientGeminiError,
   mapThinkingDepth,
   markModelCooldown,
+  markSearchGroundingCooldown,
   MODEL_LIVE,
   MODEL_TEXT,
   MODEL_TEXT_FALLBACK,
@@ -21,6 +23,7 @@ import {
   MODEL_TTS,
   withGeminiRetry,
 } from './server/gemini.ts';
+import { searchLiveWeb } from './server/webSearch.ts';
 import {
   createCustomChepeModel,
   deleteCustomChepeModel,
@@ -326,9 +329,13 @@ app.post('/api/chat', async (req, res) => {
       { role: 'user', parts: userParts },
     ];
 
-    const buildChatConfig = (modelName: string, webSearchEnabled: boolean) => {
+    const buildChatConfig = (
+      modelName: string,
+      useGoogleSearchTool: boolean,
+      webContextActive: boolean = useGoogleSearchTool
+    ) => {
       const stepTools: Array<Record<string, unknown>> = [];
-      if (webSearchEnabled) {
+      if (useGoogleSearchTool) {
         stepTools.push({ googleSearch: {} });
       }
       if (enableTools) {
@@ -336,7 +343,7 @@ app.post('/api/chat', async (req, res) => {
       }
       const cfg: Record<string, unknown> = {
         systemInstruction: buildSystemInstruction(activeMemories, {
-          enableWebSearch: webSearchEnabled,
+          enableWebSearch: webContextActive,
           enableTools,
           language,
           modelName: chepeModel.name,
@@ -348,7 +355,7 @@ app.post('/api/chat', async (req, res) => {
       };
       if (stepTools.length > 0) {
         cfg.tools = stepTools;
-        if (webSearchEnabled && enableTools) {
+        if (useGoogleSearchTool && enableTools) {
           cfg.toolConfig = { includeServerSideToolInvocations: true };
         }
       }
@@ -357,6 +364,31 @@ app.post('/api/chat', async (req, res) => {
 
     let activeModel = upstreamModel;
     let actualWebSearch = enableWebSearch;
+    let fallbackWebSources: GroundingSource[] = [];
+    let fallbackWebContextBlock = '';
+
+    const enrichContentsWithWebContext = (base: Content[], contextBlock: string): Content[] => {
+      if (!contextBlock) return base;
+      return base.map((item, idx) => {
+        if (idx !== base.length - 1 || item.role !== 'user') return item;
+        return {
+          ...item,
+          parts: [...(item.parts ?? []), { text: contextBlock }],
+        };
+      });
+    };
+
+    let useNativeSearch = enableWebSearch && !isSearchGroundingInCooldown();
+    if (enableWebSearch && !useNativeSearch && cleanMessage) {
+      const webRes = await searchLiveWeb(cleanMessage);
+      if (webRes.results.length > 0) {
+        fallbackWebSources = webRes.sources;
+        fallbackWebContextBlock = webRes.contextBlock;
+        actualWebSearch = true;
+      } else {
+        actualWebSearch = false;
+      }
+    }
 
     const generateChatStep = async (contentsToSend: Content[]) => {
       const candidates: Array<{ model: string; webSearch: boolean; retries: number }> = [];
@@ -366,38 +398,58 @@ app.post('/api/chat', async (req, res) => {
         }
       };
 
-      pushCandidate(activeModel, actualWebSearch, 1);
-      if (actualWebSearch) {
-        if (activeModel !== fallbackModel) {
-          pushCandidate(fallbackModel, true, 0);
-        }
+      pushCandidate(activeModel, useNativeSearch, useNativeSearch ? 0 : 1);
+      if (useNativeSearch) {
         pushCandidate(activeModel, false, 1);
       }
-      pushCandidate(fallbackModel, false, 2);
+      pushCandidate(fallbackModel, false, 1);
       if (fallbackModel !== MODEL_TEXT_FALLBACK) {
-        pushCandidate(MODEL_TEXT_FALLBACK, false, 2);
+        pushCandidate(MODEL_TEXT_FALLBACK, false, 1);
       }
 
       let lastErr: unknown;
       for (let i = 0; i < candidates.length; i++) {
         const cand = candidates[i];
         const isLast = i === candidates.length - 1;
+        const effectiveContents =
+          !cand.webSearch && fallbackWebContextBlock
+            ? enrichContentsWithWebContext(contentsToSend, fallbackWebContextBlock)
+            : contentsToSend;
+        const webContextActive = cand.webSearch || Boolean(fallbackWebContextBlock);
+
         try {
           const resp = await withGeminiRetry(
             () =>
               ai.models.generateContent({
                 model: cand.model,
-                contents: contentsToSend,
-                config: buildChatConfig(cand.model, cand.webSearch),
+                contents: effectiveContents,
+                config: buildChatConfig(cand.model, cand.webSearch, webContextActive),
               }),
             cand.retries
           );
           activeModel = cand.model;
-          actualWebSearch = cand.webSearch;
+          actualWebSearch = cand.webSearch || fallbackWebSources.length > 0;
           return resp;
         } catch (err) {
           lastErr = err;
-          markModelCooldown(cand.model, err);
+          const errMsg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[CHEPE AI /api/chat] candidate failed (${cand.model}, webSearch=${cand.webSearch}):`,
+            errMsg
+          );
+          if (cand.webSearch) {
+            markSearchGroundingCooldown(err);
+            useNativeSearch = false;
+            if (!fallbackWebContextBlock && cleanMessage) {
+              const webRes = await searchLiveWeb(cleanMessage);
+              if (webRes.results.length > 0) {
+                fallbackWebSources = webRes.sources;
+                fallbackWebContextBlock = webRes.contextBlock;
+              }
+            }
+          } else {
+            markModelCooldown(cand.model, err);
+          }
           if (!isLast && (isTransientGeminiError(err) || cand.webSearch)) {
             continue;
           }
@@ -509,7 +561,7 @@ app.post('/api/chat', async (req, res) => {
       response = await generateChatStep(runningContents);
     }
 
-    // Extract Google Search grounding sources
+    // Extract Google Search grounding sources + live web fallback sources
     const sources: GroundingSource[] = [];
     const seenUris = new Set<string>();
     const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
@@ -523,6 +575,12 @@ app.post('/api/chat', async (req, res) => {
         });
       }
     }
+    for (const fbSrc of fallbackWebSources) {
+      if (fbSrc.uri && !seenUris.has(fbSrc.uri)) {
+        seenUris.add(fbSrc.uri);
+        sources.push(fbSrc);
+      }
+    }
 
     const baseAssistantText =
       (response.text ?? '').trim() ||
@@ -532,7 +590,7 @@ app.post('/api/chat', async (req, res) => {
 
     const assistantText =
       enableWebSearch && !actualWebSearch
-        ? `${baseAssistantText}\n\n---\n*Nota transparente: La búsqueda web en tiempo real alcanzó el límite de cuota de la clave actual, por lo que respondí con mi conocimiento y herramientas locales sin consultar la web en vivo.*`
+        ? `${baseAssistantText}\n\n---\n*Nota transparente: No fue posible obtener resultados de búsqueda web en vivo en este turno, por lo que respondí con mi conocimiento y herramientas locales.*`
         : baseAssistantText;
 
     const now = new Date().toISOString();
@@ -623,6 +681,9 @@ app.post('/api/chat/stream', async (req, res) => {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    if (!res.writableEnded) {
+      res.write(': connected\n\n');
+    }
 
     const ai = getGeminiClient();
     const conv = getOrCreateConversation(conversationId, cleanMessage || attachments[0]?.name);
@@ -655,9 +716,13 @@ app.post('/api/chat/stream', async (req, res) => {
       { role: 'user', parts: userParts },
     ];
 
-    const buildChatConfig = (modelName: string, webSearchEnabled: boolean) => {
+    const buildChatConfig = (
+      modelName: string,
+      useGoogleSearchTool: boolean,
+      webContextActive: boolean = useGoogleSearchTool
+    ) => {
       const stepTools: Array<Record<string, unknown>> = [];
-      if (webSearchEnabled) {
+      if (useGoogleSearchTool) {
         stepTools.push({ googleSearch: {} });
       }
       if (enableTools) {
@@ -665,7 +730,7 @@ app.post('/api/chat/stream', async (req, res) => {
       }
       const cfg: Record<string, unknown> = {
         systemInstruction: buildSystemInstruction(activeMemories, {
-          enableWebSearch: webSearchEnabled,
+          enableWebSearch: webContextActive,
           enableTools,
           language,
           modelName: chepeModel.name,
@@ -677,7 +742,7 @@ app.post('/api/chat/stream', async (req, res) => {
       };
       if (stepTools.length > 0) {
         cfg.tools = stepTools;
-        if (webSearchEnabled && enableTools) {
+        if (useGoogleSearchTool && enableTools) {
           cfg.toolConfig = { includeServerSideToolInvocations: true };
         }
       }
@@ -686,6 +751,31 @@ app.post('/api/chat/stream', async (req, res) => {
 
     let activeModel = upstreamModel;
     let actualWebSearch = enableWebSearch;
+    let fallbackWebSources: GroundingSource[] = [];
+    let fallbackWebContextBlock = '';
+
+    const enrichContentsWithWebContext = (base: Content[], contextBlock: string): Content[] => {
+      if (!contextBlock) return base;
+      return base.map((item, idx) => {
+        if (idx !== base.length - 1 || item.role !== 'user') return item;
+        return {
+          ...item,
+          parts: [...(item.parts ?? []), { text: contextBlock }],
+        };
+      });
+    };
+
+    let useNativeSearch = enableWebSearch && !isSearchGroundingInCooldown();
+    if (enableWebSearch && !useNativeSearch && cleanMessage) {
+      const webRes = await searchLiveWeb(cleanMessage);
+      if (webRes.results.length > 0) {
+        fallbackWebSources = webRes.sources;
+        fallbackWebContextBlock = webRes.contextBlock;
+        actualWebSearch = true;
+      } else {
+        actualWebSearch = false;
+      }
+    }
 
     const streamStep = async (contentsToSend: Content[]) => {
       const candidates: Array<{ model: string; webSearch: boolean }> = [];
@@ -695,11 +785,8 @@ app.post('/api/chat/stream', async (req, res) => {
         }
       };
 
-      pushCandidate(activeModel, actualWebSearch);
-      if (actualWebSearch) {
-        if (activeModel !== fallbackModel) {
-          pushCandidate(fallbackModel, true);
-        }
+      pushCandidate(activeModel, useNativeSearch);
+      if (useNativeSearch) {
         pushCandidate(activeModel, false);
       }
       pushCandidate(fallbackModel, false);
@@ -712,11 +799,17 @@ app.post('/api/chat/stream', async (req, res) => {
         const cand = candidates[i];
         const isLast = i === candidates.length - 1;
         let streamedChars = 0;
+        const effectiveContents =
+          !cand.webSearch && fallbackWebContextBlock
+            ? enrichContentsWithWebContext(contentsToSend, fallbackWebContextBlock)
+            : contentsToSend;
+        const webContextActive = cand.webSearch || Boolean(fallbackWebContextBlock);
+
         try {
           const stream = await ai.models.generateContentStream({
             model: cand.model,
-            contents: contentsToSend,
-            config: buildChatConfig(cand.model, cand.webSearch),
+            contents: effectiveContents,
+            config: buildChatConfig(cand.model, cand.webSearch, webContextActive),
           });
 
           let stepText = '';
@@ -764,8 +857,15 @@ app.post('/api/chat/stream', async (req, res) => {
             }
           }
 
+          for (const fbSrc of fallbackWebSources) {
+            if (fbSrc.uri && !seenUris.has(fbSrc.uri)) {
+              seenUris.add(fbSrc.uri);
+              collectedSources.push(fbSrc);
+            }
+          }
+
           activeModel = cand.model;
-          actualWebSearch = cand.webSearch;
+          actualWebSearch = cand.webSearch || fallbackWebSources.length > 0;
           return {
             text: stepText,
             functionCalls: collectedFnCalls,
@@ -777,7 +877,23 @@ app.post('/api/chat/stream', async (req, res) => {
           };
         } catch (err) {
           lastErr = err;
-          markModelCooldown(cand.model, err);
+          console.warn(
+            `[CHEPE AI /api/chat/stream] candidate failed (${cand.model}, webSearch=${cand.webSearch}):`,
+            err instanceof Error ? err.message : String(err)
+          );
+          if (cand.webSearch) {
+            markSearchGroundingCooldown(err);
+            useNativeSearch = false;
+            if (!fallbackWebContextBlock && cleanMessage) {
+              const webRes = await searchLiveWeb(cleanMessage);
+              if (webRes.results.length > 0) {
+                fallbackWebSources = webRes.sources;
+                fallbackWebContextBlock = webRes.contextBlock;
+              }
+            }
+          } else {
+            markModelCooldown(cand.model, err);
+          }
           if (streamedChars === 0 && !isLast && (isTransientGeminiError(err) || cand.webSearch)) {
             continue;
           }
@@ -900,7 +1016,7 @@ app.post('/api/chat/stream', async (req, res) => {
 
     const assistantText =
       enableWebSearch && !actualWebSearch
-        ? `${baseAssistantText}\n\n---\n*Nota transparente: La búsqueda web en tiempo real alcanzó el límite de cuota de la clave actual, por lo que respondí con mi conocimiento y herramientas locales sin consultar la web en vivo.*`
+        ? `${baseAssistantText}\n\n---\n*Nota transparente: No fue posible obtener resultados de búsqueda web en vivo en este turno, por lo que respondí con mi conocimiento y herramientas locales.*`
         : baseAssistantText;
 
     const now = new Date().toISOString();
